@@ -1,96 +1,56 @@
 # nuzif
 
-I wrote nuzif after the third time punycode guard in URLs broke a release; it is one Python file.
+Certificate expiry checker: nuzif inspects TLS endpoints and local PEM files and tells you which ones will stop working soon.
 
-nuzif - punycode guard for URLs, in Python
-
-
-## Documentation
-
-- [Usage guide](./USAGE.md): commands, flags and exit codes
-- [Design notes](./DESIGN.md): scope and the decisions behind the output format
-- [FAQ](./FAQ.md): common questions about punycode guard
-- [Changelog](./CHANGELOG.md): what changed in each release
-- [Examples](./EXAMPLES.md): sample inputs and the reports they produce
-- [Releases](https://github.com/gomyx/nuzif/releases) and [wiki](https://github.com/gomyx/nuzif/wiki)
-
-## Motivation
-
-Background. The WHATWG URL standard and RFC 3986 parse some inputs differently. On top of that, default ports (80, 443) are usually dropped in canonical form.
-
-## Running it
+## Usage
 
 ```sh
-python -m nuzif sample.url
+nuzif api.corp.internal:443 mail.corp.internal:587/smtp /etc/ssl/private/ldap.pem
 ```
 
-From code:
-
-```python
-from main import run
-
-code = run(["--format ndjson", "sample.url"])
-raise SystemExit(code)
+```
+TARGET                          DAYS  ISSUER            NOTE
+api.corp.internal:443             61  Corp Issuing CA 2
+mail.corp.internal:587            12  Corp Issuing CA 1  intermediate expires first (9d)
+/etc/ssl/private/ldap.pem         -3  self              EXPIRED
 ```
 
-Exit codes: 0 clean, 1 findings, 2 unreadable input.
+## Why the whole chain matters
 
-## What it catches
+Most home grown scripts read the leaf certificate and stop. An outage is just as complete when an intermediate lapses, and nobody has a calendar reminder for a certificate they never requested. nuzif walks every certificate the server sends, reports the earliest end date in the set, and says which link it came from.
 
-- A path of /a/../b normalizes to /b, which some proxies skip.
-- Query parameter order is not significant to most servers but breaks naive caching.
-- Percent-encoding is case-insensitive in hex digits but many tools compare bytes.
-- Internationalized domain names are compared in punycode form.
+It also notes when the server omits an intermediate altogether. Desktop browsers often paper over that by fetching the missing piece themselves, while `curl`, Java clients and phones fail outright.
 
-## Getting it
+## Install
+
+Requires Python 3.9 and the `cryptography` package.
 
 ```sh
-pip install git+https://github.com/gomyx/nuzif
+python3 -m venv .venv && .venv/bin/pip install ./nuzif
 ```
 
-Single file, standard library only. Works on Python 3.10 or newer.
+## Targets
 
-## Flags
+- `host:port` performs an ordinary TLS handshake with SNI set to the host.
+- Append `/smtp`, `/imap` or `/postgres` to negotiate STARTTLS first.
+- A file path reads every certificate block in the file.
+- `@hosts.txt` reads targets from a list, one per line, with `#` comments.
+- `host:port=name` sends a different SNI value than the address you dial, which is how you examine one virtual host behind a shared balancer.
 
-| Option | Effect |
-|---|---|
-| `--limit N` | inspect at most N URLs |
-| `--format ndjson` | one JSON object per finding |
-| `-` | read from stdin |
-| `--fail-fast` | stop at the first finding |
-| `--silent` | suppress output; rely on the exit code |
+## Thresholds
 
-## Known gaps
+`--warn 30` and `--crit 7` are the defaults. Exit status follows the familiar monitoring convention: 0 fine, 1 warning, 2 critical, 3 unknown. Unknown covers refused connections and handshakes that never complete, and those are kept separate so a firewall change does not masquerade as an expired certificate.
 
-Speed is secondary to correct, repeatable results.
+For short lived certificates fixed day counts make little sense. A seven day certificate is always inside a thirty day warning. Use `--warn 33%` to warn when less than a third of the validity period remains.
 
-## Helping out
+## Machine output
 
-Bug reports with a tiny reproducing URL get fixed first.
+`--json` prints an array with `target`, `days_left`, `not_after`, `serial`, `subject_alt_names` and `chain_depth`. Feed it to whatever draws your dashboards.
 
-## Notes on URLs
+## What nuzif will not tell you
 
-The WHATWG URL standard and RFC 3986 parse some inputs differently. Default ports (80, 443) are usually dropped in canonical form. A path of /a/../b normalizes to /b, which some proxies skip. Query parameter order is not significant to most servers but breaks naive caching. Percent-encoding is case-insensitive in hex digits but many tools compare bytes. Internationalized domain names are compared in punycode form.
+It does not check revocation, cipher strength or protocol versions. A host that passes here can still be badly configured. Verification against your trust store is reported in the NOTE column but never changes the exit code unless you add `--require-trust`, because internal authorities are common and the tool cannot know which ones you meant to rely on.
 
-## Sample output
+## Scheduling
 
-```
-nuzif [pass] URL #1: the WHATWG URL standard and RFC 3986 parse some inputs diffe
-nuzif [note] URL #2: default ports (80, 443) are usually dropped in canonical for
-nuzif [repair] URL #3: a path of /a/../b normalizes to /b, which some proxies skip
-nuzif [pass] URL #4: query parameter order is not significant to most servers but
-nuzif [pass] URL #5: percent-encoding is case-insensitive in hex digits but many 
-nuzif [repair] URL #6: internationalized domain names are compared in punycode form
-```
-
-## Tests
-
-Each rule has a fixture under tests/ and an expected report; the runner diffs them exactly. A fixed bug gets a new fixture.
-
-## Choices made
-
-Strict by default, with flags to loosen. Ambiguity is reported, never guessed. Output is ordered and reproducible.
-
-## History
-
-- v0.1.0: initial tagged release.
+Run it once a day from whatever scheduler you have. Twenty concurrent connections is the default, so a few hundred targets finish in well under a minute. Add `--timeout 4` if some of them sit behind a link that drops packets instead of refusing them.
